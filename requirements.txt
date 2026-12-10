@@ -1,0 +1,2 @@
+# Pure Python 3.11 standard library runtime (zero third-party dependencies).
+# No packages are required from PyPI.

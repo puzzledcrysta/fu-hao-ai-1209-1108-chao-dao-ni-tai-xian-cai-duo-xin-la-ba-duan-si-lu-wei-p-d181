@@ -1,0 +1,18 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nbti-draw-break"
+version = "0.1.0"
+description = "Superconducting NbTi multi-filamentary wire drawing pass breakage-rate micro-batch gradient accumulation engine"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+nbti-draw-break = "nbti_draw_break.cli:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

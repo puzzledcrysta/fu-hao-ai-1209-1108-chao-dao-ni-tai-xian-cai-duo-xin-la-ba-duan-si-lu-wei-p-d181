@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18487:18487"
+    environment:
+      PYTHONPATH: /app/src
+      NBTI_DB_PATH: /app/data/nbti_draw_break.db
+      NBTI_PORT: "18487"
+    restart: unless-stopped
