@@ -136,18 +136,78 @@ class WireHttpApp:
             return HTTPStatus.OK, {
                 "action": "rollback_schedule", "target_version": out.target_version,
                 "rolled_back_commits": out.rolled_back_commits,
+                "purged_quarantine_count": out.purged_quarantine_count,
                 "restored_checkpoint": out.restored_checkpoint.to_dict(),
             }
         retract_id = str(payload.get("retract_spool_id") or "").strip()
         if retract_id:
-            out = self.store.retract_spool(retract_id)
+            out = self.store.retract_spool(
+                retract_id,
+                replay_delta_fn=self._build_exact_replay_callback(),
+            )
             return HTTPStatus.OK, {
                 "action": "retract_spool", "spool_id": out.spool_id,
                 "retracted_commit_ids": list(out.retracted_commit_ids),
+                "partially_retracted_commit_ids": list(out.partially_retracted_commit_ids),
                 "replayed_commit_count": out.replayed_commit_count,
+                "purged_quarantine_count": out.purged_quarantine_count,
+                "exact_replay_used": out.exact_replay_used,
                 "restored_checkpoint": out.restored_checkpoint.to_dict(),
             }
         raise SpoolStoreError("rollback request requires 'target_version' or 'retract_spool_id'")
+
+    def _build_exact_replay_callback(self):
+        """Deterministic fixed-point replay callback wired to this app's pipeline services."""
+        from nbti_draw_break.pass_ingest.contracts import DrawingPassRecord
+        from nbti_draw_break.spool_store.contracts import CommitRecord, QuarantinedPassEntry, ReplayCommitResult, WireCheckpoint
+        import time
+
+        ingest, gate, fold, store = self.ingest, self.gate, self.fold, self.store
+        scaler, accum = self.scaler, self.accum
+
+        def _replay(current: WireCheckpoint, commit: CommitRecord, retracted_spool_id: str) -> ReplayCommitResult:
+            surviving = [
+                rec
+                for rec in commit.pass_records
+                if bool(rec.get("is_dummy_pass")) or str(rec.get("spool_id")) != retracted_spool_id
+            ]
+            manifest = ingest.ingest_batch(
+                [DrawingPassRecord.from_dict(rec) for rec in surviving],
+                micro_batch_size=max(1, len(surviving)),
+            )
+            tagged = [tp for sl in manifest.slices for tp in sl.passes]
+            scaled = scaler.scale_passes(tagged, schedule_version=commit.schedule_version)
+            gated, _ = gate.gate_passes(scaled.items)
+            finalized, metrics = accum.accumulate_micro_batches([gated], current)
+            now_ts = int(time.time())
+            entries = tuple(
+                QuarantinedPassEntry(
+                    commit_id=commit.commit_id,
+                    spool_id=gp.scaled.tagged.record.spool_id,
+                    die_pass_no=gp.scaled.tagged.record.die_pass_no,
+                    pass_ts=gp.scaled.tagged.record.pass_ts,
+                    reason=gp.reason,
+                    risk_score=gp.risk_score,
+                    created_ts=now_ts,
+                )
+                for gp in gated
+                if gp.quarantined and gp.scaled.tagged.record.spool_id != retracted_spool_id
+            )
+            return ReplayCommitResult(
+                new_weights=metrics.new_weights,
+                new_bias=metrics.new_bias,
+                new_tension_comp_n=metrics.new_tension_comp_n,
+                total_effective_weight_q=(
+                    current.total_effective_weight_q + finalized.accumulator.effective_weight_q
+                ),
+                delta_payload=metrics.to_delta_payload(
+                    fold_digest=finalized.digest,
+                    effective_weight_q_delta=finalized.accumulator.effective_weight_q,
+                ),
+                quarantined_entries=entries,
+            )
+
+        return _replay
 
 
 def create_http_server(

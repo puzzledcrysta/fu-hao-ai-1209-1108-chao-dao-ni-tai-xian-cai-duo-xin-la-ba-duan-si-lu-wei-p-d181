@@ -17,6 +17,7 @@ from nbti_draw_break.spool_store.contracts import (
     DieSchedule,
     IdempotencyMismatchError,
     QuarantinedPassEntry,
+    ReplayCommitResult,
     RetractionOutcome,
     RollbackOutcome,
     ScheduleConflictError,
@@ -41,12 +42,20 @@ _SCHEMA_SQL = (
     "CREATE TABLE IF NOT EXISTS spool_commit_log ("
     "commit_id TEXT PRIMARY KEY, spool_ids_json TEXT NOT NULL, batch_digest TEXT NOT NULL, "
     "schedule_version INTEGER NOT NULL, prev_checkpoint_id TEXT NOT NULL, next_checkpoint_id TEXT NOT NULL, "
-    "delta_payload_json TEXT NOT NULL, status TEXT NOT NULL, created_ts INTEGER NOT NULL);"
+    "delta_payload_json TEXT NOT NULL, status TEXT NOT NULL, created_ts INTEGER NOT NULL, "
+    "pass_records_json TEXT NOT NULL DEFAULT '[]');"
     "CREATE TABLE IF NOT EXISTS quarantined_passes ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, commit_id TEXT NOT NULL, spool_id TEXT NOT NULL, "
     "die_pass_no INTEGER NOT NULL, pass_ts INTEGER NOT NULL, reason TEXT NOT NULL, "
     "risk_score REAL NOT NULL, created_ts INTEGER NOT NULL);"
 )
+
+
+def _ensure_column_migration(conn: sqlite3.Connection) -> None:
+    """Add columns introduced after the initial snapshot to pre-existing databases."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(spool_commit_log)").fetchall()}
+    if "pass_records_json" not in cols:
+        conn.execute("ALTER TABLE spool_commit_log ADD COLUMN pass_records_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def compute_checkpoint_digest(
@@ -78,6 +87,7 @@ class SpoolStoreService:
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.execute("PRAGMA busy_timeout = 5000")
             self._conn.executescript(_SCHEMA_SQL)
+            _ensure_column_migration(self._conn)
             if int(self._conn.execute("SELECT COUNT(*) FROM die_schedules").fetchone()[0]) == 0:
                 self.register_schedule(DEFAULT_FEATURE_MEANS, DEFAULT_FEATURE_SCALES, DEFAULT_FEATURE_ANCHORS)
 
@@ -150,11 +160,13 @@ class SpoolStoreService:
         )
 
     def _to_commit(self, r: sqlite3.Row) -> CommitRecord:
+        keys = r.keys()
+        pass_records = tuple(json.loads(r["pass_records_json"])) if "pass_records_json" in keys else ()
         return CommitRecord(
             str(r["commit_id"]), tuple(str(s) for s in json.loads(r["spool_ids_json"])),
             str(r["batch_digest"]), int(r["schedule_version"]), str(r["prev_checkpoint_id"]),
             str(r["next_checkpoint_id"]), dict(json.loads(r["delta_payload_json"])),
-            str(r["status"]), int(r["created_ts"]),
+            str(r["status"]), int(r["created_ts"]), pass_records,
         )
 
     def _require_row(self, sql: str, params: tuple[Any, ...], err: str) -> sqlite3.Row:
@@ -185,11 +197,12 @@ class SpoolStoreService:
         expected_version: int, expected_step: int, new_weights: Sequence[float],
         new_bias: float, new_tension_comp_n: float, total_effective_weight_q: int,
         delta_payload: dict[str, Any], quarantined_entries: Sequence[QuarantinedPassEntry] = (),
-        created_ts: int | None = None,
+        created_ts: int | None = None, pass_records: Sequence[dict[str, Any]] = (),
     ) -> CommitOutcome:
         if not commit_id or not commit_id.strip():
             raise SpoolStoreError("commit_id must be non-empty")
         ts = int(time.time()) if created_ts is None else int(created_ts)
+        pass_blob = json.dumps([dict(rec) for rec in pass_records], sort_keys=True)
         with self._write_tx() as cur:
             existing = cur.execute("SELECT * FROM spool_commit_log WHERE commit_id = ?", (commit_id,)).fetchone()
             if existing is not None:
@@ -209,9 +222,12 @@ class SpoolStoreService:
                 active_v, active_s + 1, new_weights, new_bias, new_tension_comp_n, total_effective_weight_q, True, ts,
             )
             cur.execute(
-                "INSERT INTO spool_commit_log VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?)",
+                "INSERT INTO spool_commit_log (commit_id, spool_ids_json, batch_digest, schedule_version, "
+                "prev_checkpoint_id, next_checkpoint_id, delta_payload_json, status, created_ts, pass_records_json) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?, ?)",
                 (commit_id, json.dumps(sorted(set(str(s) for s in spool_ids))), batch_digest,
-                 active_v, str(ckpt_row["checkpoint_id"]), next_ckpt.checkpoint_id, json.dumps(delta_payload, sort_keys=True), ts),
+                 active_v, str(ckpt_row["checkpoint_id"]), next_ckpt.checkpoint_id,
+                 json.dumps(delta_payload, sort_keys=True), ts, pass_blob),
             )
             for q in quarantined_entries:
                 cur.execute(
@@ -228,51 +244,143 @@ class SpoolStoreService:
                 "UPDATE spool_commit_log SET status = 'ROLLED_BACK' WHERE schedule_version > ? AND status = 'COMMITTED'",
                 (int(target_version),),
             ).rowcount
+            # Invalidated batches must not leave alarms hanging on the shift ledger.
+            purged = cur.execute(
+                "DELETE FROM quarantined_passes WHERE commit_id IN ("
+                "SELECT commit_id FROM spool_commit_log WHERE status = 'ROLLED_BACK')"
+            ).rowcount
             cur.execute("UPDATE die_schedules SET is_active = 0 WHERE is_active = 1")
             cur.execute("UPDATE die_schedules SET is_active = 1 WHERE version = ?", (int(target_version),))
             row = cur.execute(
-                "SELECT * FROM wire_checkpoints WHERE schedule_version = ? ORDER BY step_index DESC, created_ts DESC LIMIT 1",
+                "SELECT * FROM wire_checkpoints WHERE schedule_version = ? "
+                "ORDER BY step_index DESC, rowid DESC LIMIT 1",
                 (int(target_version),),
             ).fetchone()
             cur.execute("UPDATE wire_checkpoints SET is_active = 0 WHERE is_active = 1")
             cur.execute("UPDATE wire_checkpoints SET is_active = 1 WHERE checkpoint_id = ?", (str(row["checkpoint_id"]),))
             ckpt_id = str(row["checkpoint_id"])
-        return RollbackOutcome(int(target_version), int(rolled), self.get_checkpoint_by_id(ckpt_id))
+        return RollbackOutcome(
+            int(target_version), int(rolled), self.get_checkpoint_by_id(ckpt_id), int(purged),
+        )
 
     def retract_spool(
         self, spool_id: str,
-        replay_delta_fn: Callable[[WireCheckpoint, dict[str, Any]], tuple[tuple[float, ...], float, float, int]] | None = None,
+        replay_delta_fn: Callable[[WireCheckpoint, CommitRecord, str], ReplayCommitResult] | None = None,
     ) -> RetractionOutcome:
+        """Retract one spool while preserving every co-committed good spool.
+
+        Commits that contain ``spool_id`` are partially replayed with the bad spool's
+        passes stripped; every later surviving commit is replayed on top of the rebuilt
+        checkpoint chain so the final state is bit-identical to recomputing from the
+        retained spools alone. Commits without stored passes fall back to the legacy
+        floating-point delta path.
+        """
         with self._write_tx() as cur:
             ver = int(cur.execute("SELECT version FROM die_schedules WHERE is_active = 1 LIMIT 1").fetchone()["version"])
-            commits = [self._to_commit(r) for r in cur.execute("SELECT * FROM spool_commit_log WHERE schedule_version = ? AND status = 'COMMITTED' ORDER BY rowid ASC", (ver,)).fetchall()]
-            hit = next((i for i, c in enumerate(commits) if spool_id in c.spool_ids), None)
-            if hit is None:
+            # Stream commits instead of materializing every stored pass payload up front:
+            # keeping the whole shift's pass records live would make retraction memory
+            # scale with shift length even though only one commit is replayed at a time.
+            commit_ids = [
+                str(r[0])
+                for r in cur.execute(
+                    "SELECT commit_id FROM spool_commit_log "
+                    "WHERE schedule_version = ? AND status = 'COMMITTED' ORDER BY rowid ASC",
+                    (ver,),
+                ).fetchall()
+            ]
+            # Locate the first commit that *exactly* owns the spool (substring matching
+            # would confuse SP-1 with SP-10 inside the JSON array).
+            start_index, prev_checkpoint_id = -1, None
+            for i, cid in enumerate(commit_ids):
+                row = cur.execute(
+                    "SELECT spool_ids_json, prev_checkpoint_id FROM spool_commit_log WHERE commit_id = ?",
+                    (cid,),
+                ).fetchone()
+                if spool_id in tuple(str(s) for s in json.loads(row[0])):
+                    start_index, prev_checkpoint_id = i, str(row[1])
+                    break
+            if start_index < 0:
                 return RetractionOutcome(spool_id, (), 0, self._to_ckpt(cur.execute("SELECT * FROM wire_checkpoints WHERE is_active = 1 LIMIT 1").fetchone()))
-            current = self._to_ckpt(cur.execute("SELECT * FROM wire_checkpoints WHERE checkpoint_id = ?", (commits[hit].prev_checkpoint_id,)).fetchone())
-            retracted_ids, replayed, now_ts = [], 0, int(time.time())
-            for c in commits[hit:]:
-                if spool_id in c.spool_ids:
+            current = self._to_ckpt(
+                cur.execute("SELECT * FROM wire_checkpoints WHERE checkpoint_id = ?", (prev_checkpoint_id,)).fetchone()
+            )
+            fully_retracted: list[str] = []
+            partially_retracted: list[str] = []
+            replayed, purged, now_ts, exact_used = 0, 0, int(time.time()), True
+            for cid in commit_ids[start_index:]:
+                c = self._to_commit(
+                    cur.execute("SELECT * FROM spool_commit_log WHERE commit_id = ?", (cid,)).fetchone()
+                )
+                contains_bad = spool_id in c.spool_ids
+                # Strip only the bad spool's *active* passes. Dummy / inactive padding
+                # passes carry no spool ownership and zero contribution, so they must be
+                # retained to keep the fixed-point reduction identical to a recompute
+                # that simply never trained on the bad spool.
+                surviving_records = [
+                    rec
+                    for rec in c.pass_records
+                    if bool(rec.get("is_dummy_pass")) or str(rec.get("spool_id")) != spool_id
+                ]
+                active_survivors = [rec for rec in surviving_records if not bool(rec.get("is_dummy_pass"))]
+                if contains_bad and not active_survivors:
+                    # Whole-commit spool (or fully stripped commit): retire it entirely.
                     cur.execute("UPDATE spool_commit_log SET status = 'RETRACTED' WHERE commit_id = ?", (c.commit_id,))
-                    cur.execute("DELETE FROM quarantined_passes WHERE commit_id = ? AND spool_id = ?", (c.commit_id, spool_id))
-                    retracted_ids.append(c.commit_id)
+                    purged += cur.execute(
+                        "DELETE FROM quarantined_passes WHERE commit_id = ? AND spool_id = ?",
+                        (c.commit_id, spool_id),
+                    ).rowcount
+                    fully_retracted.append(c.commit_id)
                     continue
-                if replay_delta_fn is not None:
-                    w_new, b_new, t_new, q_new = replay_delta_fn(current, c.delta_payload)
+                if contains_bad:
+                    # Mixed batch: drop only the bad spool's alarms; the good spools stay valid.
+                    purged += cur.execute(
+                        "DELETE FROM quarantined_passes WHERE commit_id = ? AND spool_id = ?",
+                        (c.commit_id, spool_id),
+                    ).rowcount
+                    partially_retracted.append(c.commit_id)
+                if replay_delta_fn is not None and c.pass_records:
+                    result = replay_delta_fn(current, c, spool_id)
+                    w_new, b_new, t_new = result.new_weights, result.new_bias, result.new_tension_comp_n
+                    q_new, new_payload, new_q_entries = (
+                        result.total_effective_weight_q, result.delta_payload, tuple(result.quarantined_entries),
+                    )
                 else:
+                    # Legacy commits without stored passes cannot be bit-exactly replayed;
+                    # fall back to the floating-point delta chain and flag the downgrade.
+                    exact_used = False
+                    new_q_entries = ()
                     dw = c.delta_payload.get("weight_delta", [0.0] * len(current.weights))
                     w_new = tuple(w + float(d) for w, d in zip(current.weights, dw))
                     b_new = current.bias + float(c.delta_payload.get("bias_delta", 0.0))
                     t_new = current.tension_comp_n + float(c.delta_payload.get("tension_delta_n", 0.0))
                     q_new = current.total_effective_weight_q + int(c.delta_payload.get("effective_weight_q_delta", 0))
+                    new_payload = c.delta_payload
                 prev_id = current.checkpoint_id
-                current = self._insert_ckpt(cur, f"ckpt-v{ver:04d}-s{current.step_index + 1:04d}-r{replayed:03d}-{c.commit_id[:6]}", ver, current.step_index + 1, w_new, b_new, t_new, q_new, False, now_ts)
-                cur.execute("UPDATE spool_commit_log SET prev_checkpoint_id = ?, next_checkpoint_id = ? WHERE commit_id = ?", (prev_id, current.checkpoint_id, c.commit_id))
+                current = self._insert_ckpt(
+                    cur, f"ckpt-v{ver:04d}-s{current.step_index + 1:04d}-r{replayed:03d}-{c.commit_id[:6]}",
+                    ver, current.step_index + 1, w_new, b_new, t_new, q_new, False, now_ts,
+                )
+                surviving_spools = sorted(s for s in c.spool_ids if s != spool_id) or list(c.spool_ids)
+                cur.execute(
+                    "UPDATE spool_commit_log SET prev_checkpoint_id = ?, next_checkpoint_id = ?, "
+                    "spool_ids_json = ?, delta_payload_json = ? WHERE commit_id = ?",
+                    (prev_id, current.checkpoint_id, json.dumps(surviving_spools),
+                     json.dumps(new_payload, sort_keys=True), c.commit_id),
+                )
+                for q in new_q_entries:
+                    cur.execute(
+                        "INSERT INTO quarantined_passes (commit_id, spool_id, die_pass_no, pass_ts, reason, risk_score, created_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        (c.commit_id, q.spool_id, int(q.die_pass_no), int(q.pass_ts), q.reason, float(q.risk_score), int(q.created_ts)),
+                    )
                 replayed += 1
             cur.execute("UPDATE wire_checkpoints SET is_active = 0 WHERE is_active = 1")
             cur.execute("UPDATE wire_checkpoints SET is_active = 1 WHERE checkpoint_id = ?", (current.checkpoint_id,))
             final_id = current.checkpoint_id
-        return RetractionOutcome(spool_id, tuple(retracted_ids), replayed, self.get_checkpoint_by_id(final_id))
+        return RetractionOutcome(
+            spool_id, tuple(fully_retracted), replayed, self.get_checkpoint_by_id(final_id),
+            partially_retracted_commit_ids=tuple(partially_retracted),
+            purged_quarantine_count=purged, exact_replay_used=exact_used,
+        )
 
     def list_commits(self, limit: int = 50) -> list[CommitRecord]:
         with self._lock:
@@ -280,5 +388,10 @@ class SpoolStoreService:
 
     def list_quarantined(self, limit: int = 100) -> list[QuarantinedPassEntry]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM quarantined_passes ORDER BY id DESC LIMIT ?", (int(limit),)).fetchall()
+            rows = self._conn.execute(
+                "SELECT q.* FROM quarantined_passes AS q "
+                "JOIN spool_commit_log AS c ON c.commit_id = q.commit_id "
+                "WHERE c.status = 'COMMITTED' ORDER BY q.id DESC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
             return [QuarantinedPassEntry(str(r["commit_id"]), str(r["spool_id"]), int(r["die_pass_no"]), int(r["pass_ts"]), str(r["reason"]), float(r["risk_score"]), int(r["created_ts"])) for r in rows]

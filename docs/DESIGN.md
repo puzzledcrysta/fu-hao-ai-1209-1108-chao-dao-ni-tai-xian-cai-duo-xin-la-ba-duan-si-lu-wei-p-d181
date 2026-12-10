@@ -42,7 +42,7 @@ pass_ingest     spool_store
 5. `strand_fold`：将单道次贡献量转换为规范排序的定点精确累加单元，提供满足交换律与结合律的多分片归约运算。
 6. `draw_accum`：执行带正则化的断丝率线性回归微批梯度累积、L2 范数裁剪、道次衰减步长更新与推荐张力补偿量求解，并协调状态持久化。
 7. `break_audit`：汇总批前预测与批后残差指标，检查虚道次零影响与误差漂移，输出线盘放行或暂扣裁决。
-8. `wire_probe`：编排五模式批不变一致性验证、并发配模回滚脏状态回放以及线性内存占用基准测试。
+8. `wire_probe`：编排五模式批不变一致性验证、并发配模回滚脏状态回放、混批撤回逐位等价核验（`verify_retraction_equivalence`）、撤回相对整班重算的耗时/峰值内存基准（`benchmark_retraction_vs_full_recompute`）、交盘并发一致性压力（`run_concurrency_consistency`）以及线性内存占用基准测试。
 
 ## 3. 核心数值设计
 
@@ -69,9 +69,12 @@ IEEE-754 双精度浮点数加法不满足严格结合律，在打乱样本顺�
 `spool_store` 使用 SQLite WAL 模式并启用外键及 `IMMEDIATE` 写事务控制并发冲突：
 
 - **配模版本固定**：每个批次计算前绑定具体的 `schedule_version`，确保特征缩放与模型参数更新始终对齐同一配模版本。
-- **乐观锁保护**：提交更新时校验 `expected_version == current_version`，过期版本写入立即抛出 `ScheduleConflictError`。
+- **乐观锁保护**：提交更新时校验 `expected_version == current_version` 与 `expected_step == current_step`，过期版本写入立即抛出 `ScheduleConflictError`。
 - **幂等提交**：`spool_commit_log` 以 `commit_id` 为唯一键并记录 `batch_digest`；相同 `commit_id` 且摘要一致的重复请求直接返回既有检查点，防止梯度重复计入；相同 `commit_id` 但摘要不同则拒绝写入。
-- **迟到线盘撤回与回滚隔离**：每个提交均保存精确的整数归约快照与提交前检查点。撤回特定线盘或回滚到指定历史版本时，在单事务内原子重算或恢复目标检查点并使后续失效版本不可见，确保并发中的过期写请求无法污染激活状态。
+- **混批部分撤回（好线盘零误伤）**：每条提交在 `pass_records_json` 中留存本批原始道次。撤回某坏线盘时，含该线盘的混批提交不会被整体作废，而是仅剔除该线盘的**有效道次**（虚道次无 spool 归属且零贡献，原样保留），对剩余道次按 `ingest → scale → gate → fold → step` 原管线重放；其后的每个存活提交在重建出的检查点链上依次定点重放。最终检查点与"只用留存线盘从零重算"逐位一致（含 `state_digest`），由 `wire_probe.verify_retraction_equivalence` 守护。仅当某提交剔除后再无有效道次时才将其标记为 `RETRACTED`。
+- **撤回流式化（高频不阻塞交接）**：撤回先只读提交 id 序列定位首个命中点，再在单事务内逐提交懒加载道次、重放后即释放，内存高水位只与单个提交大小挂钩、不随整班提交数增长；耗时仅与命中点之后的提交数成正比。`wire_probe.benchmark_retraction_vs_full_recompute` 核验撤回的耗时与峰值内存均低于整班重算。
+- **回滚与告警隔离**：配模回滚在同一 `IMMEDIATE` 事务内把失效提交标记为 `ROLLED_BACK`、物理删除其 `quarantined_passes` 告警，并切换激活配模与检查点（按 `step_index, rowid` 稳定选取）。台账查询 `list_quarantined` 内连接 `spool_commit_log` 且仅放行 `COMMITTED` 提交，确保已作废结果与告警无法再次生效或悬挂在当班台账。
+- **并发单一版本收敛**：所有写操作（提交、撤回、回滚）经同一把 `RLock` 与单条 SQLite 连接串行化，撤回/回滚与并发交盘冲突时过期写入由乐观锁拒绝。`wire_probe.run_concurrency_consistency` 在多线程交错压力下核验：任一时刻仅有一个激活检查点、激活步数与有效提交数一致、台账张力与激活检查点张力同源、无孤儿告警。
 
 ## 5. 后续演进接口预留
 

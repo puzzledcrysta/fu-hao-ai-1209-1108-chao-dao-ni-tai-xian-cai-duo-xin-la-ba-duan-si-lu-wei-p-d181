@@ -192,6 +192,7 @@ class DrawAccumService:
             effective_weight_q_delta=finalized.accumulator.effective_weight_q,
         )
         new_total_weight_q = prev_ckpt.total_effective_weight_q + finalized.accumulator.effective_weight_q
+        pass_records = [gp.scaled.tagged.record.to_dict() for gp in all_passes]
 
         outcome = self._store.commit_batch_update(
             commit_id=commit_id,
@@ -206,6 +207,7 @@ class DrawAccumService:
             delta_payload=delta_payload,
             quarantined_entries=quarantined,
             created_ts=now_ts,
+            pass_records=pass_records,
         )
         post_acc = self._folder.fold_passes(
             all_passes,

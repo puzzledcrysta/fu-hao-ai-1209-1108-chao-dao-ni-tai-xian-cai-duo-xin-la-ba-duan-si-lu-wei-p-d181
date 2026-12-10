@@ -9,22 +9,32 @@ import tempfile
 import threading
 import time
 import tracemalloc
-from typing import Sequence
+from typing import Any, Sequence
 
 from nbti_draw_break.break_audit.service import BreakAuditService
 from nbti_draw_break.draw_accum.service import DrawAccumService
 from nbti_draw_break.filament_gate.service import FilamentGateService
 from nbti_draw_break.pass_ingest.contracts import DrawingPassRecord, PassWindowPolicy
 from nbti_draw_break.pass_ingest.service import PassIngestService
-from nbti_draw_break.spool_store.contracts import ScheduleConflictError
+from nbti_draw_break.spool_store.contracts import (
+    CommitRecord,
+    QuarantinedPassEntry,
+    ReplayCommitResult,
+    ScheduleConflictError,
+    SpoolStoreError,
+    WireCheckpoint,
+)
 from nbti_draw_break.spool_store.service import SpoolStoreService
 from nbti_draw_break.strand_fold.contracts import FoldAccumulator
 from nbti_draw_break.strand_fold.service import StrandFoldService
 from nbti_draw_break.wire_probe.contracts import (
     BenchmarkReport,
+    ConcurrencyConsistencyReport,
     FaultReplayReport,
     FiveModeParityReport,
     ModeSnapshot,
+    RetractionEquivalenceReport,
+    RetractionPerformanceReport,
 )
 from nbti_draw_break.wire_scale.service import WireScaleService
 
@@ -177,11 +187,19 @@ class WireProbeService:
             replay_b = _commit("cmt-beta-1", recs_b, exp_v=1, exp_s=after_rb.step_index)
             idem_ok = replay_b.commit_outcome.replayed and store.get_active_checkpoint().state_digest == v1_pin.state_digest
             target_spool = recs_a[0].spool_id
-            ret = store.retract_spool(target_spool)
+            ret = store.retract_spool(
+                target_spool,
+                replay_delta_fn=self._exact_replay_callback(store, scaler=scaler, accum=accum),
+            )
+            # cmt-alpha-1 is a mixed batch: the bad spool is stripped but the good spool survives,
+            # so the commit is partially replayed rather than voided; beta is replayed on top.
             retract_ok = (
-                len(ret.retracted_commit_ids) == 1 and ret.replayed_commit_count == 1
-                and ret.restored_checkpoint.step_index == 1
-                and ret.restored_checkpoint.total_effective_weight_q == res_b.finalized_fold.accumulator.effective_weight_q
+                len(ret.retracted_commit_ids) == 0
+                and len(ret.partially_retracted_commit_ids) == 1
+                and ret.exact_replay_used
+                and ret.replayed_commit_count == 2
+                and ret.restored_checkpoint.step_index == 2
+                and ret.purged_quarantine_count >= 0
                 and res_a.finalized_fold.accumulator.effective_weight_q > 0
             )
             final_ckpt = store.get_active_checkpoint()
@@ -231,3 +249,385 @@ class WireProbeService:
             if not was_tracing:
                 tracemalloc.stop()
             store.close()
+
+    # ------------------------------------------------------------------
+    # Exact fixed-point retraction replay and its verification probes
+    # ------------------------------------------------------------------
+
+    def _exact_replay_callback(
+        self,
+        store: SpoolStoreService,
+        scaler: WireScaleService | None = None,
+        accum: DrawAccumService | None = None,
+    ) -> Any:
+        """Build the deterministic replay callback used by ``SpoolStoreService.retract_spool``.
+
+        The callback re-runs the exact ingest -> scale -> gate -> fold -> step pipeline on
+        the surviving passes of a stored commit, so replayed checkpoints are bit-identical
+        to a from-scratch recomputation over the retained spools. Scaler and accumulator
+        are injected when the caller already owns them, avoiding per-retraction service
+        construction that would inflate the allocation high-water mark.
+        """
+        ingest = self._ingest
+        gate = self._gate
+        fold = self._fold
+        accum = accum or DrawAccumService(store, fold)
+        scaler = scaler or WireScaleService(store)
+
+        def _replay(
+            current: WireCheckpoint, commit: CommitRecord, retracted_spool_id: str,
+        ) -> ReplayCommitResult:
+            if not commit.pass_records:
+                raise SpoolStoreError(
+                    f"commit {commit.commit_id} has no stored passes; exact replay unavailable"
+                )
+            # Strip only the bad spool's active passes; dummy padding stays (zero contribution).
+            surviving = [
+                rec
+                for rec in commit.pass_records
+                if bool(rec.get("is_dummy_pass")) or str(rec.get("spool_id")) != retracted_spool_id
+            ]
+            manifest = ingest.ingest_batch(surviving, micro_batch_size=len(surviving))
+            tagged = [tp for sl in manifest.slices for tp in sl.passes]
+            scaled = scaler.scale_passes(tagged, schedule_version=commit.schedule_version)
+            gated, _ = gate.gate_passes(scaled.items)
+            finalized, metrics = accum.accumulate_micro_batches([gated], current)
+            now_ts = int(time.time())
+            q_entries = tuple(
+                QuarantinedPassEntry(
+                    commit_id=commit.commit_id,
+                    spool_id=gp.scaled.tagged.record.spool_id,
+                    die_pass_no=gp.scaled.tagged.record.die_pass_no,
+                    pass_ts=gp.scaled.tagged.record.pass_ts,
+                    reason=gp.reason,
+                    risk_score=gp.risk_score,
+                    created_ts=now_ts,
+                )
+                for gp in gated
+                if gp.quarantined and gp.scaled.tagged.record.spool_id != retracted_spool_id
+            )
+            payload = metrics.to_delta_payload(
+                fold_digest=finalized.digest,
+                effective_weight_q_delta=finalized.accumulator.effective_weight_q,
+            )
+            total_q = current.total_effective_weight_q + finalized.accumulator.effective_weight_q
+            # Drop intermediate pipeline objects before the next replay bounds retained memory.
+            del manifest, tagged, scaled, gated, finalized
+            return ReplayCommitResult(
+                new_weights=metrics.new_weights,
+                new_bias=metrics.new_bias,
+                new_tension_comp_n=metrics.new_tension_comp_n,
+                total_effective_weight_q=total_q,
+                delta_payload=payload,
+                quarantined_entries=q_entries,
+            )
+
+        return _replay
+
+    def _commit_pipeline(
+        self,
+        store: SpoolStoreService,
+        scaler: WireScaleService,
+        accum: DrawAccumService,
+        audit: BreakAuditService,
+        commit_id: str,
+        recs: Sequence[DrawingPassRecord],
+        batch_size: int = 8,
+        exp_v: int | None = None,
+        exp_s: int | None = None,
+    ):
+        manifest = self._ingest.ingest_batch(recs, micro_batch_size=batch_size)
+        version = store.get_active_schedule().version if exp_v is None else exp_v
+        gated_slices, all_gated = [], []
+        for sl in manifest.slices:
+            scaled = scaler.scale_passes(sl.passes, schedule_version=version)
+            gated, _ = self._gate.gate_passes(scaled.items)
+            gated_slices.append(gated)
+            all_gated.extend(gated)
+        res = accum.apply_and_commit(
+            commit_id, manifest.batch_digest, gated_slices,
+            expected_version=exp_v, expected_step=exp_s,
+        )
+        audit.reconcile_batch(res, all_gated)
+        return res
+
+    def verify_retraction_equivalence(
+        self,
+        spool_prefix: str = "SP-EQ",
+        seed: int = 4242,
+        passes_per_commit: int = 12,
+        commit_count: int = 4,
+    ) -> RetractionEquivalenceReport:
+        """Partial retraction must equal a clean recomputation over retained spools only."""
+        # --- Primary store: build the committed shift history -----------------
+        store = SpoolStoreService(":memory:")
+        try:
+            scaler, accum, audit = (
+                WireScaleService(store), DrawAccumService(store, self._fold), BreakAuditService(store),
+            )
+            committed: list[tuple[str, list[DrawingPassRecord]]] = []
+            for k in range(commit_count):
+                recs = self.generate_synthetic_passes(
+                    passes_per_commit, seed=seed + k * 17,
+                    spool_prefix=f"{spool_prefix}-B{k:02d}",
+                    include_sentinels=True, include_necking=True,
+                )
+                cid = f"eq-cmt-{k:02d}"
+                self._commit_pipeline(store, scaler, accum, audit, cid, recs)
+                committed.append((cid, recs))
+
+            target_spool = committed[0][1][0].spool_id
+            pre_ledger = {
+                (q.commit_id, q.spool_id, q.die_pass_no, q.pass_ts)
+                for q in store.list_quarantined(limit=10_000)
+            }
+            outcome = store.retract_spool(
+                target_spool,
+                replay_delta_fn=self._exact_replay_callback(store, scaler=scaler, accum=accum),
+            )
+            retracted_ckpt = store.get_active_checkpoint()
+            post_ledger = {
+                (q.commit_id, q.spool_id, q.die_pass_no, q.pass_ts)
+                for q in store.list_quarantined(limit=10_000)
+            }
+            ledger_clean = all(item[1] != target_spool for item in post_ledger) and post_ledger.issubset(pre_ledger)
+        finally:
+            store.close()
+
+        # --- Reference store: recompute from retained spools only ------------
+        ref_store = SpoolStoreService(":memory:")
+        try:
+            ref_scaler, ref_accum, ref_audit = (
+                WireScaleService(ref_store),
+                DrawAccumService(ref_store, self._fold),
+                BreakAuditService(ref_store),
+            )
+            ref_step = 0
+            for cid, recs in committed:
+                kept = [r for r in recs if r.spool_id != target_spool]
+                if not kept:
+                    continue
+                res = self._commit_pipeline(
+                    ref_store, ref_scaler, ref_accum, ref_audit,
+                    f"ref-{cid}", kept, exp_v=1, exp_s=ref_step,
+                )
+                ref_step = res.commit_outcome.checkpoint.step_index
+            ref_ckpt = ref_store.get_active_checkpoint()
+        finally:
+            ref_store.close()
+
+        max_w = max(
+            (abs(a - b) for a, b in zip(retracted_ckpt.weights, ref_ckpt.weights)), default=0.0,
+        )
+        return RetractionEquivalenceReport(
+            retracted_spool_id=target_spool,
+            retracted_commit_ids=outcome.retracted_commit_ids,
+            partially_retracted_commit_ids=outcome.partially_retracted_commit_ids,
+            replayed_commit_count=outcome.replayed_commit_count,
+            exact_replay_used=outcome.exact_replay_used,
+            weights_match=retracted_ckpt.weights == ref_ckpt.weights,
+            bias_match=retracted_ckpt.bias == ref_ckpt.bias,
+            tension_match=retracted_ckpt.tension_comp_n == ref_ckpt.tension_comp_n,
+            weight_q_match=retracted_ckpt.total_effective_weight_q == ref_ckpt.total_effective_weight_q,
+            state_digest_match=retracted_ckpt.state_digest == ref_ckpt.state_digest,
+            ledger_quarantine_clean=ledger_clean,
+            max_abs_weight_diff=round(max_w, 15),
+            max_abs_tension_diff=round(abs(retracted_ckpt.tension_comp_n - ref_ckpt.tension_comp_n), 15),
+            retracted_checkpoint_digest=retracted_ckpt.state_digest,
+            reference_checkpoint_digest=ref_ckpt.state_digest,
+        )
+
+    def benchmark_retraction_vs_full_recompute(
+        self,
+        commit_count: int = 24,
+        passes_per_commit: int = 24,
+        seed: int = 9090,
+    ) -> RetractionPerformanceReport:
+        """Measure that incremental retraction beats a full-shift recompute in time and peak memory.
+
+        Both sides are measured as the *incremental* allocation high-water mark of the
+        operation itself (the steady-state store is excluded), after a warm-up that moves
+        one-time Decimal/import allocations into the baseline. The retraction only replays
+        commits from the first hit onward, so its cost is bounded by the affected suffix
+        rather than the whole shift.
+        """
+        self.generate_synthetic_passes(4, seed=seed - 1)  # warm-up allocations
+        was_tracing = tracemalloc.is_tracing()
+        if not was_tracing:
+            tracemalloc.start()
+
+        def _build_loaded_store():
+            loaded = SpoolStoreService(":memory:")
+            sc, ac, au = (
+                WireScaleService(loaded),
+                DrawAccumService(loaded, self._fold),
+                BreakAuditService(loaded),
+            )
+            history: list[tuple[str, list[DrawingPassRecord]]] = []
+            for k in range(commit_count):
+                recs = self.generate_synthetic_passes(
+                    passes_per_commit, seed=seed + k * 31,
+                    spool_prefix=f"SP-PERF-B{k:02d}",
+                    include_sentinels=False, include_necking=False,
+                )
+                cid = f"perf-cmt-{k:02d}"
+                self._commit_pipeline(loaded, sc, ac, au, cid, recs)
+                history.append((cid, recs))
+            return loaded, history, sc, ac
+
+        # --- Incremental retraction cost on a fully loaded store -------------
+        store, committed, perf_scaler, perf_accum = _build_loaded_store()
+        try:
+            target_spool = committed[0][1][0].spool_id
+            callback = self._exact_replay_callback(
+                store, scaler=perf_scaler, accum=perf_accum,
+            )
+            tracemalloc.reset_peak()
+            baseline_curr, _ = tracemalloc.get_traced_memory()
+            t0 = time.perf_counter()
+            outcome = store.retract_spool(target_spool, replay_delta_fn=callback)
+            retr_elapsed = (time.perf_counter() - t0) * 1000.0
+            _, retr_peak = tracemalloc.get_traced_memory()
+            retr_inc_peak = max(0, retr_peak - baseline_curr)
+        finally:
+            store.close()
+
+        # --- Full-shift recompute cost from an empty store -------------------
+        ref_store = SpoolStoreService(":memory:")
+        try:
+            ref_scaler, ref_accum, ref_audit = (
+                WireScaleService(ref_store),
+                DrawAccumService(ref_store, self._fold),
+                BreakAuditService(ref_store),
+            )
+            tracemalloc.reset_peak()
+            baseline_curr, _ = tracemalloc.get_traced_memory()
+            t0 = time.perf_counter()
+            ref_step = 0
+            for cid, recs in committed:
+                kept = [r for r in recs if r.is_dummy_pass or r.spool_id != target_spool]
+                if not [r for r in kept if not r.is_dummy_pass]:
+                    continue
+                res = self._commit_pipeline(
+                    ref_store, ref_scaler, ref_accum, ref_audit,
+                    f"ref-{cid}", kept, exp_v=1, exp_s=ref_step,
+                )
+                ref_step = res.commit_outcome.checkpoint.step_index
+            full_elapsed = (time.perf_counter() - t0) * 1000.0
+            _, full_peak = tracemalloc.get_traced_memory()
+            full_inc_peak = max(0, full_peak - baseline_curr)
+        finally:
+            ref_store.close()
+            if not was_tracing:
+                tracemalloc.stop()
+
+        return RetractionPerformanceReport(
+            commit_count=commit_count,
+            passes_per_commit=passes_per_commit,
+            retraction_elapsed_ms=round(retr_elapsed, 4),
+            full_recompute_elapsed_ms=round(full_elapsed, 4),
+            retraction_peak_kb=round(retr_inc_peak / 1024.0, 3),
+            full_recompute_peak_kb=round(full_inc_peak / 1024.0, 3),
+            replayed_commit_count=outcome.replayed_commit_count,
+            faster_than_full_recompute=retr_elapsed < full_elapsed,
+            lower_peak_memory=retr_inc_peak <= full_inc_peak,
+        )
+
+    def run_concurrency_consistency(
+        self,
+        worker_count: int = 6,
+        commits_per_worker: int = 8,
+        seed: int = 7070,
+    ) -> ConcurrencyConsistencyReport:
+        """Stress retractions, rollbacks, and hand-over commits against one shared store."""
+        store = SpoolStoreService(":memory:")
+        scaler, accum, audit = (
+            WireScaleService(store), DrawAccumService(store, self._fold), BreakAuditService(store),
+        )
+        callback = self._exact_replay_callback(store, scaler=scaler, accum=accum)
+        seed_bank = [seed + i * 101 for i in range(worker_count * commits_per_worker)]
+        seed_lock = threading.Lock()
+        counters = {"attempted": 0, "conflicts": 0, "retractions": 0, "rollbacks": 0}
+        counter_lock = threading.Lock()
+        barrier = threading.Barrier(worker_count)
+
+        def _next_seed() -> int:
+            with seed_lock:
+                return seed_bank.pop() if seed_bank else seed
+
+        def _worker(worker_idx: int) -> None:
+            barrier.wait()
+            for j in range(commits_per_worker):
+                s = _next_seed()
+                recs = self.generate_synthetic_passes(
+                    10, seed=s, spool_prefix=f"SP-C{worker_idx:02d}-W{j:02d}",
+                    include_sentinels=False, include_necking=False,
+                )
+                cid = f"cc-cmt-{worker_idx:02d}-{j:02d}-{s}"
+                with counter_lock:
+                    counters["attempted"] += 1
+                try:
+                    self._commit_pipeline(store, scaler, accum, audit, cid, recs, batch_size=5)
+                except ScheduleConflictError:
+                    with counter_lock:
+                        counters["conflicts"] += 1
+                # Every few cycles, race a retraction or a schedule rollback.
+                if j % 3 == 1:
+                    with counter_lock:
+                        counters["retractions"] += 1
+                    try:
+                        store.retract_spool(recs[0].spool_id, replay_delta_fn=callback)
+                    except (ScheduleConflictError, SpoolStoreError):
+                        pass
+                if j % 5 == 4:
+                    with counter_lock:
+                        counters["rollbacks"] += 1
+                    try:
+                        store.rollback_to_version(store.get_active_schedule().version)
+                    except SpoolStoreError:
+                        pass
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(worker_count)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        active_ckpt = store.get_active_checkpoint()
+        active_sched = store.get_active_schedule()
+        active_rows = store._conn.execute(  # noqa: SLF001 - invariant probe needs raw view
+            "SELECT COUNT(*) FROM wire_checkpoints WHERE is_active = 1"
+        ).fetchone()[0]
+        single_active = int(active_rows) == 1
+        committed = store.list_commits(limit=10_000)
+        effective = [c for c in committed if c.status == "COMMITTED" and c.schedule_version == active_sched.version]
+        step_matches = active_ckpt.step_index == len(effective)
+        snapshot = audit.build_store_audit_snapshot(limit=10_000)
+        audit_matches = (
+            snapshot.active_tension_comp_n == active_ckpt.tension_comp_n
+            and snapshot.active_step_index == active_ckpt.step_index
+            and snapshot.active_state_digest == active_ckpt.state_digest
+        )
+        orphan_alarms = store._conn.execute(  # noqa: SLF001
+            "SELECT COUNT(*) FROM quarantined_passes AS q "
+            "JOIN spool_commit_log AS c ON c.commit_id = q.commit_id "
+            "WHERE c.status != 'COMMITTED'"
+        ).fetchone()[0]
+        store.close()
+
+        return ConcurrencyConsistencyReport(
+            worker_count=worker_count,
+            commits_attempted=counters["attempted"],
+            conflicts_caught=counters["conflicts"],
+            retractions_attempted=counters["retractions"],
+            rollbacks_attempted=counters["rollbacks"],
+            final_active_version=active_sched.version,
+            final_active_step=active_ckpt.step_index,
+            single_active_checkpoint=single_active,
+            ledger_matches_active_checkpoint=step_matches,
+            audit_tension_matches_checkpoint=audit_matches,
+            orphan_alarm_count=int(orphan_alarms),
+            invariant_held=(
+                single_active and step_matches and audit_matches and int(orphan_alarms) == 0
+            ),
+        )

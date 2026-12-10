@@ -76,6 +76,7 @@
 - `delta_payload_json TEXT NOT NULL`
 - `status TEXT NOT NULL`（`COMMITTED` / `RETRACTED` / `ROLLED_BACK`）
 - `created_ts INTEGER NOT NULL`
+- `pass_records_json TEXT NOT NULL DEFAULT '[]'`：提交时的原始道次快照，供混批部分撤回时按原管线定点重放；旧库启动时自动 `ALTER TABLE` 补列。
 
 ### 3.4 `quarantined_passes`
 保存被缩颈离群门控拦截或传感器故障隔离的道次记录：
@@ -107,5 +108,5 @@
 - `GET /routes` -> `200 OK`：`{"routes": ["GET /healthz", "GET /routes", "POST /api/wire/spools", "GET /api/wire/schedules", "POST /api/wire/rollback", "GET /api/wire/audit"]}`
 - `POST /api/wire/spools` -> 请求体含 `commit_id`、`expected_version`（可选）、`micro_batch_size`（可选）、`window_min_ts`、`window_max_ts`、`passes`（道次列表）；返回 `200 OK`（更新结果与对账摘要）或 `409 Conflict`（乐观锁版本冲突 / 幂等摘要冲突）或 `400 Bad Request`（参数校验错误）。
 - `GET /api/wire/schedules` -> 返回全部 `die_schedules` 列表与当前激活 `wire_checkpoint`。
-- `POST /api/wire/rollback` -> 请求体支持 `target_version`（配模回滚）或 `retract_spool_id`（迟到线盘撤回）；返回 `200 OK` 及恢复后的检查点信息。
-- `GET /api/wire/audit` -> 返回最近提交历史、隔离道次统计及暂扣线盘评估报告。
+- `POST /api/wire/rollback` -> 请求体支持 `target_version`（配模回滚）或 `retract_spool_id`（迟到线盘撤回）；返回 `200 OK` 及恢复后的检查点信息。配模回滚响应额外含 `purged_quarantine_count`（被作废批次清理的告警条数）；线盘撤回响应额外含 `partially_retracted_commit_ids`（混批中仅剔除坏线盘、好线盘继续生效的提交）、`purged_quarantine_count` 与 `exact_replay_used`（是否走与留存线盘重算逐位一致的定点重放）。
+- `GET /api/wire/audit` -> 返回最近提交历史、隔离道次统计及暂扣线盘评估报告。隔离道次仅统计状态仍为 `COMMITTED` 的提交；`RETRACTED` / `ROLLED_BACK` 提交的告警不在当班台账中出现。

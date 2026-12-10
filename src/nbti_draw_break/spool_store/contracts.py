@@ -78,6 +78,7 @@ class CommitRecord:
     delta_payload: dict[str, Any]
     status: str
     created_ts: int
+    pass_records: tuple[dict[str, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,19 @@ class RollbackOutcome:
     target_version: int
     rolled_back_commits: int
     restored_checkpoint: WireCheckpoint
+    purged_quarantine_count: int = 0
+
+
+@dataclass(frozen=True)
+class ReplayCommitResult:
+    """Fixed-point replay output for a single surviving commit during partial retraction."""
+
+    new_weights: tuple[float, ...]
+    new_bias: float
+    new_tension_comp_n: float
+    total_effective_weight_q: int
+    delta_payload: dict[str, Any]
+    quarantined_entries: tuple[QuarantinedPassEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -101,3 +115,6 @@ class RetractionOutcome:
     retracted_commit_ids: tuple[str, ...]
     replayed_commit_count: int
     restored_checkpoint: WireCheckpoint
+    partially_retracted_commit_ids: tuple[str, ...] = ()
+    purged_quarantine_count: int = 0
+    exact_replay_used: bool = True
